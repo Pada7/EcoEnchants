@@ -32,7 +32,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: latest
+          gradle-version: '9.9.2'
 
       - name: Build
         run: |
