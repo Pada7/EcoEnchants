@@ -1,4 +1,4 @@
-name: Build EcoEnchants Complete & Auto Release
+name: 自动编译 EcoEnchants
 
 on:
   push:
@@ -31,8 +31,18 @@ jobs:
           java-version: '25'
 
       - uses: gradle/actions/setup-gradle@v6
-        with:
-          gradle-version: '9.9.2'
+        # 不指定 gradle-version，使用项目自带的 gradlew Wrapper
+
+      - name: Fix EssentialsX repository
+        run: |
+          echo "== Scanning for repo.codemc.org references =="
+          grep -rl "repo.codemc.org" --include="*.gradle" --include="*.kts" . || true
+          grep -rl "repo.codemc.org" --include="*.gradle" --include="*.kts" . | while read -r file; do
+            sed -i 's|https://repo.codemc.org/repository/[^"'"'"' ]*|https://repo.essentialsx.net/releases/|g' "$file"
+            echo "Patched: $file"
+          done
+          echo "== After patch =="
+          grep -rn "essentialsx.net\|codemc" --include="*.gradle" --include="*.kts" . || true
 
       - name: Build
         run: |
@@ -47,9 +57,13 @@ jobs:
           ECO=$(grep -E '^eco-version=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
           [ -z "$ECO" ] && ECO="unknown"
           TAG="v${VERSION}"
-          JAR=$(find bin -name "EcoEnchants v${VERSION}.jar" 2>/dev/null | head -n1)
-          [ -z "$JAR" ] && JAR=$(find bin -name "EcoEnchants v*.jar" 2>/dev/null | head -n1)
-          [ -z "$JAR" ] && exit 1
+          JAR=$(find bin build/libs -name "EcoEnchants v${VERSION}.jar" 2>/dev/null | head -n1)
+          [ -z "$JAR" ] && JAR=$(find bin build/libs -name "EcoEnchants v*.jar" 2>/dev/null | head -n1)
+          if [ -z "$JAR" ]; then
+            echo "Jar not found. Listing candidate dirs:"
+            ls -R bin build/libs 2>/dev/null || true
+            exit 1
+          fi
           FINAL="EcoEnchants-${VERSION}.jar"
           cp "$JAR" "$FINAL"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -71,7 +85,7 @@ jobs:
           CURRENT="${{ steps.meta.outputs.tag }}"
           REPO="${{ github.repository }}"
           gh release delete -R "$REPO" "$CURRENT" --yes --cleanup-tag || true
-          gh release list -R "$REPO" --limit 100 --json tagName -q '.[].tagName' | while read -r tag; do
+          gh release list -R "$REPO" --limit 1000 --json tagName -q '.[].tagName' | while read -r tag; do
             [ -z "$tag" ] && continue
             [ "$tag" = "$CURRENT" ] && continue
             gh release delete -R "$REPO" "$tag" --yes --cleanup-tag || true
