@@ -1,15 +1,14 @@
-name: 自动编译 EcoEnchants
+name: Build and Release EcoEnchants
 
 on:
   push:
     branches: [master, main]
   workflow_dispatch:
   schedule:
-    - cron: '0 16 * * 0'
+    - cron: '0 16 * * 0' # 每周一北京时间 00:00
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -18,12 +17,32 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      eco: ${{ steps.meta.outputs.eco }}
+      revision: ${{ steps.meta.outputs.revision }}
+      time: ${{ steps.package.outputs.time }}
     steps:
       - uses: actions/checkout@v5
         with:
           repository: Auxilor/EcoEnchants
           ref: master
-          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read upstream versions
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          for key in version eco-version; do
+            value=$(awk -F= -v key="$key" '$1 == key {gsub(/[[:space:]]/, "", $2); print $2; exit}' gradle.properties)
+            if [[ ! "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
+              echo "::error::Missing or invalid $key in gradle.properties"
+              exit 1
+            fi
+            echo "${key%-version}=$value" >> "$GITHUB_OUTPUT"
+          done
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-java@v5
         with:
@@ -31,78 +50,91 @@ jobs:
           java-version: '25'
 
       - uses: gradle/actions/setup-gradle@v6
-        # 不指定 gradle-version，使用项目自带的 gradlew Wrapper
 
-      - name: Fix EssentialsX repository
-        run: |
-          echo "== Scanning for repo.codemc.org references =="
-          grep -rl "repo.codemc.org" --include="*.gradle" --include="*.kts" . || true
-          grep -rl "repo.codemc.org" --include="*.gradle" --include="*.kts" . | while read -r file; do
-            sed -i 's|https://repo.codemc.org/repository/[^"'"'"' ]*|https://repo.essentialsx.net/releases/|g' "$file"
-            echo "Patched: $file"
-          done
-          echo "== After patch =="
-          grep -rn "essentialsx.net\|codemc" --include="*.gradle" --include="*.kts" . || true
-
-      - name: Build
+      - name: Build with pinned dependencies
         run: |
           chmod +x ./gradlew
-          ./gradlew clean libreforgeJar --full-stacktrace --no-daemon
+          ./gradlew clean libreforgeJar -PuseGradleVersions=true --stacktrace --no-daemon
 
-      - name: Prepare release
-        id: meta
+      - name: Verify and package JAR
+        id: package
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          VERSION=$(grep -E '^version=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
-          [ -z "$VERSION" ] && VERSION="unknown"
-          ECO=$(grep -E '^eco-version=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')
-          [ -z "$ECO" ] && ECO="unknown"
-          TAG="v${VERSION}"
-          JAR=$(find bin build/libs -name "EcoEnchants v${VERSION}.jar" 2>/dev/null | head -n1)
-          [ -z "$JAR" ] && JAR=$(find bin build/libs -name "EcoEnchants v*.jar" 2>/dev/null | head -n1)
-          if [ -z "$JAR" ]; then
-            echo "Jar not found. Listing candidate dirs:"
-            ls -R bin build/libs 2>/dev/null || true
-            exit 1
-          fi
-          FINAL="EcoEnchants-${VERSION}.jar"
-          cp "$JAR" "$FINAL"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "eco=$ECO" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "jar=$FINAL" >> "$GITHUB_OUTPUT"
-          echo "time=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %Z')" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          for dir in bin build/libs; do
+            jar="$dir/EcoEnchants v$VERSION.jar"
+            [[ -s "$jar" ]] || continue
+            unzip -tq "$jar"
+            mkdir -p dist
+            cp "$jar" "dist/EcoEnchants-$VERSION.jar"
+            echo "time=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S UTC%:z')" >> "$GITHUB_OUTPUT"
+            exit 0
+          done
+          echo "::error::Could not find EcoEnchants v$VERSION.jar"
+          find bin build/libs -type f -name '*.jar' 2>/dev/null || true
+          exit 1
 
       - uses: actions/upload-artifact@v6
         with:
           name: EcoEnchants-${{ steps.meta.outputs.version }}
-          path: ${{ steps.meta.outputs.jar }}
+          path: dist/EcoEnchants-${{ steps.meta.outputs.version }}.jar
+          if-no-files-found: error
           retention-days: 30
 
-      - name: Delete old releases
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          CURRENT="${{ steps.meta.outputs.tag }}"
-          REPO="${{ github.repository }}"
-          gh release delete -R "$REPO" "$CURRENT" --yes --cleanup-tag || true
-          gh release list -R "$REPO" --limit 1000 --json tagName -q '.[].tagName' | while read -r tag; do
-            [ -z "$tag" ] && continue
-            [ "$tag" = "$CURRENT" ] && continue
-            gh release delete -R "$REPO" "$tag" --yes --cleanup-tag || true
-          done
-
-      - uses: softprops/action-gh-release@v3
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    concurrency:
+      group: ecoenchants-release
+      cancel-in-progress: false
+    env:
+      TAG: v${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v5
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: EcoEnchants ${{ steps.meta.outputs.version }}
-          body: |
-            基于 [Auxilor/EcoEnchants](https://github.com/Auxilor/EcoEnchants) master 自动编译。
+          name: EcoEnchants-${{ needs.build.outputs.version }}
+          path: dist
 
-            **版本：** `${{ steps.meta.outputs.version }}`
-            **依赖：** [eco ${{ steps.meta.outputs.eco }}](https://modrinth.com/plugin/eco-plugin)
-
-            **编译时间：** ${{ steps.meta.outputs.time }}
-          files: ${{ steps.meta.outputs.jar }}
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          name: EcoEnchants ${{ needs.build.outputs.version }}
+          files: dist/EcoEnchants-${{ needs.build.outputs.version }}.jar
+          fail_on_unmatched_files: true
+          overwrite_files: true
           make_latest: true
+          body: |
+            自动编译自 [Auxilor/EcoEnchants](https://github.com/Auxilor/EcoEnchants) 的 `master` 分支。
+            Automatically built from the `master` branch of [Auxilor/EcoEnchants](https://github.com/Auxilor/EcoEnchants).
+
+            | 项目 / Item | 详情 / Details |
+            | --- | --- |
+            | 插件版本 / Plugin version | `${{ needs.build.outputs.version }}` |
+            | 依赖 / Dependency | [eco ${{ needs.build.outputs.eco }}](https://modrinth.com/plugin/eco-plugin) |
+            | 上游提交 / Upstream commit | [`${{ needs.build.outputs.revision }}`](https://github.com/Auxilor/EcoEnchants/commit/${{ needs.build.outputs.revision }}) |
+            | 编译时间 / Build time | ${{ needs.build.outputs.time }} |
+
+            <!-- ecoenchants-auto-build -->
+
+      - name: Remove previous automated releases
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq '.[] | select(.draft == false and .prerelease == false)
+              | select((.body // "") | contains("<!-- ecoenchants-auto-build -->"))
+              | .tag_name' > "$RUNNER_TEMP/old-tags"
+          while IFS= read -r tag; do
+            [[ "$tag" != "$TAG" && "$tag" =~ ^v[0-9][a-zA-Z0-9._+-]*$ ]] || continue
+            gh release delete "$tag" --yes --cleanup-tag
+          done < "$RUNNER_TEMP/old-tags"
