@@ -4,7 +4,6 @@
 - Publish GitHub Releases on a scheduled basis.
 - Preserve all historical releases.
 - Link each release to its corresponding upstream commit.
-- Provide the corresponding source code, build scripts, and license information.
 
 ## Project Disclaimer
 
