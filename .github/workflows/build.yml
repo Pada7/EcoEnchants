@@ -1,3 +1,4 @@
+
 name: Build and Release EcoEnchants
 
 on:
@@ -22,6 +23,7 @@ jobs:
       eco: ${{ steps.meta.outputs.eco }}
       revision: ${{ steps.meta.outputs.revision }}
       time: ${{ steps.package.outputs.time }}
+
     steps:
       - uses: actions/checkout@v5
         with:
@@ -29,19 +31,67 @@ jobs:
           ref: master
           persist-credentials: false
 
+      # 优先使用 Auxilor Maven 解析 com.willfp 依赖
+      - name: Prioritize Auxilor Maven repository
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("build.gradle.kts")
+          content = path.read_text(encoding="utf-8-sig")
+
+          marker = 'includeGroup("com.willfp")'
+
+          if marker in content:
+              print("Auxilor exclusive repository already configured.")
+              raise SystemExit(0)
+
+          pattern = r'(?m)^([ \t]*)mavenLocal\(\)[ \t]*$'
+          match = re.search(pattern, content)
+
+          if not match:
+              raise SystemExit("Could not locate mavenLocal() in build.gradle.kts")
+
+          indent = match.group(1)
+
+          block = (
+              f'{indent}exclusiveContent {{\n'
+              f'{indent}    forRepository {{\n'
+              f'{indent}        maven("https://repo.auxilor.io/repository/maven-public/")\n'
+              f'{indent}    }}\n'
+              f'{indent}    filter {{\n'
+              f'{indent}        includeGroup("com.willfp")\n'
+              f'{indent}    }}\n'
+              f'{indent}}}\n'
+          )
+
+          content = content[:match.start()] + block + content[match.start():]
+          path.write_text(content, encoding="utf-8")
+
+          print("Auxilor exclusive repository configured successfully.")
+          PY
+
       - name: Read upstream versions
         id: meta
         shell: bash
         run: |
           set -euo pipefail
+
           for key in version eco-version; do
             value=$(awk -F= -v key="$key" '$1 == key {gsub(/[[:space:]]/, "", $2); print $2; exit}' gradle.properties)
+
             if [[ ! "$value" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]; then
               echo "::error::Missing or invalid $key in gradle.properties"
               exit 1
             fi
+
             echo "${key%-version}=$value" >> "$GITHUB_OUTPUT"
           done
+
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-java@v5
@@ -51,10 +101,36 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
+      # 仅针对 HTTP 429 进行重试
       - name: Build with pinned dependencies
+        shell: bash
         run: |
+          set -euo pipefail
           chmod +x ./gradlew
-          ./gradlew clean libreforgeJar -PuseGradleVersions=true --stacktrace --no-daemon
+
+          for attempt in 1 2 3; do
+            log="$RUNNER_TEMP/gradle-build-$attempt.log"
+
+            if ./gradlew clean libreforgeJar \
+              -PuseGradleVersions=true \
+              --stacktrace \
+              --no-daemon 2>&1 | tee "$log"; then
+              exit 0
+            fi
+
+            if ! grep -Eqi 'status code 429|HTTP 429|Too Many Requests' "$log"; then
+              exit 1
+            fi
+
+            if [[ "$attempt" -lt 3 ]]; then
+              delay=$((attempt * 20))
+              echo "::warning::Maven HTTP 429. Retrying in ${delay} seconds."
+              sleep "$delay"
+            fi
+          done
+
+          echo "::error::Build failed after 3 HTTP 429 attempts."
+          exit 1
 
       - name: Verify and package JAR
         id: package
@@ -63,15 +139,22 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
+
           for dir in bin build/libs; do
             jar="$dir/EcoEnchants v$VERSION.jar"
+
             [[ -s "$jar" ]] || continue
+
             unzip -tq "$jar"
+
             mkdir -p dist
             cp "$jar" "dist/EcoEnchants-$VERSION.jar"
+
             echo "time=$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S UTC%:z')" >> "$GITHUB_OUTPUT"
+
             exit 0
           done
+
           echo "::error::Could not find EcoEnchants v$VERSION.jar"
           find bin build/libs -type f -name '*.jar' 2>/dev/null || true
           exit 1
@@ -86,20 +169,25 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-24.04
+
     permissions:
       contents: write
       actions: read
+
     concurrency:
       group: ecoenchants-release
       cancel-in-progress: false
+
     env:
       TAG: v${{ needs.build.outputs.version }}
+
     steps:
       - uses: actions/download-artifact@v5
         with:
           name: EcoEnchants-${{ needs.build.outputs.version }}
           path: dist
 
+      # 发布或更新当前版本，不清理历史版本
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -122,19 +210,3 @@ jobs:
             | 编译时间 / Build time | ${{ needs.build.outputs.time }} |
 
             <!-- ecoenchants-auto-build -->
-
-      - name: Remove previous automated releases
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-            --jq '.[] | select(.draft == false and .prerelease == false)
-              | select((.body // "") | contains("<!-- ecoenchants-auto-build -->"))
-              | .tag_name' > "$RUNNER_TEMP/old-tags"
-          while IFS= read -r tag; do
-            [[ "$tag" != "$TAG" && "$tag" =~ ^v[0-9][a-zA-Z0-9._+-]*$ ]] || continue
-            gh release delete "$tag" --yes --cleanup-tag
-          done < "$RUNNER_TEMP/old-tags"
